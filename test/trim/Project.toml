@@ -2,4 +2,11 @@
 HTTP = "cd3eb016-35fb-5094-929b-558a96fad6f3"
 JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
 JuliaC = "acedd4c2-ced6-4a15-accc-2607eb759ba2"
+Libiconv_jll = "94ce4f54-9a6c-5748-9c1c-f9c7231a4531"
 OpenAPI = "d5e62ea6-ddf3-4d43-8e4c-ad5e6c8bfd7d"
+
+[compat]
+# Libiconv_jll 1.18.1 is built on LazyJLLWrappers, whose `__init__` reads an
+# untyped global, so `--trim=safe` cannot verify it. Remove this cap once a
+# trim-safe release is available (JuliaPackaging/BinaryBuilder2.jl#243).
+Libiconv_jll = "=1.18.0"
