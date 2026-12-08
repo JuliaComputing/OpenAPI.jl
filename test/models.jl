@@ -22,6 +22,7 @@
         "ConditionalRecord",
         "NumericChoice",
         "NanChoice",
+        "BoolOrInteger",
     )
         id = lowercase(name)
         paths["/" * id] = OpenAPI.obj(
@@ -68,6 +69,12 @@
                     OpenAPI.obj("const" => "NaN"),
                     OpenAPI.obj("type" => "number"),
                     OpenAPI.obj("type" => "boolean"),
+                ],
+            ),
+            "BoolOrInteger" => OpenAPI.obj(
+                "anyOf" => Any[
+                    OpenAPI.obj("type" => "boolean"),
+                    OpenAPI.obj("type" => "integer"),
                 ],
             ),
             "Record" => OpenAPI.obj(
@@ -167,8 +174,13 @@
 
     for (input, expected) in (1.0 => 1.0, 1 => 1.0, true => true, "NaN" => "NaN")
         for validate in (true, false)
-            decoded = call(:_decode, C.NanChoice, input, validate).value
-            @test decoded === expected
+            @test call(:_decode, C.NanChoice, input, validate).value === expected
+        end
+    end
+    # Without validation, integers must not decode as the boolean variant.
+    for (input, expected) in (0 => Int64(0), 1 => Int64(1), true => true, false => false)
+        for validate in (true, false)
+            @test call(:_decode, C.BoolOrInteger, input, validate).value === expected
         end
     end
 
