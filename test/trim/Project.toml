@@ -8,5 +8,5 @@ OpenAPI = "d5e62ea6-ddf3-4d43-8e4c-ad5e6c8bfd7d"
 [compat]
 # Libiconv_jll 1.18.1 is built on LazyJLLWrappers, whose `__init__` reads an
 # untyped global, so `--trim=safe` cannot verify it. Remove this cap once a
-# trim-safe release is available.
+# trim-safe release is available (JuliaPackaging/BinaryBuilder2.jl#243).
 Libiconv_jll = "=1.18.0"
