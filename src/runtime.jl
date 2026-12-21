@@ -424,18 +424,56 @@ end
 
 function _deep_object_reference(schema, reference)
     target = SchemaEngine.reference_target(schema, schema.root, "\$ref")
-    if target === nothing
-        target = try
-            SchemaEngine.Resources.resolve(
-                schema.registry,
-                SchemaEngine.Resources.Reference(schema.root.resource, reference),
-            ).id
-        catch
-            nothing
-        end
+    target === nothing && return _deep_object_resolve(schema, reference)
+    return SchemaEngine.trysubschema(schema, target)
+end
+
+function _deep_object_resolve(schema, reference::AbstractString)
+    target = try
+        SchemaEngine.Resources.resolve(
+            schema.registry,
+            SchemaEngine.Resources.Reference(schema.root.resource, reference),
+        ).id
+    catch
+        nothing
     end
     target === nothing && return nothing
     return SchemaEngine.trysubschema(schema, target)
+end
+
+# The `oneOf`/`anyOf` alternative the discriminator names for `value`, or
+# `nothing` when `data` has no discriminator or the tag names no schema. A tag
+# is looked up in `mapping`, then as the name of an alternative's `\$ref`
+# target (the implicit mapping), then falls back to `defaultMapping`. The
+# variants of a discriminated union often declare no required fields and so
+# all accept any object; typing the leaves by the first one that validates
+# instead turns a leaf another variant declares a string into a number.
+function _deep_object_discriminated(schema, data::AbstractDict, value)
+    value isa AbstractDict || return nothing
+    discriminator = get(data, "discriminator", nothing)
+    discriminator isa AbstractDict || return nothing
+    property = get(discriminator, "propertyName", nothing)
+    property isa AbstractString || return nothing
+    leaf = get(value, property, nothing)
+    leaf isa _DeepObjectLeaf || return nothing
+    tag = leaf.text
+    mapping = get(discriminator, "mapping", nothing)
+    reference = mapping isa AbstractDict ? get(mapping, tag, nothing) : nothing
+    reference isa AbstractString && return _deep_object_resolve(schema, reference)
+    for keyword in ("oneOf", "anyOf")
+        alternatives = get(data, keyword, nothing)
+        alternatives isa AbstractVector || continue
+        for (index, alternative) in enumerate(alternatives)
+            alternative isa AbstractDict || continue
+            target = get(alternative, "\$ref", nothing)
+            target isa AbstractString || continue
+            last(split(target, '/')) == tag || continue
+            return _deep_object_child(schema, keyword, string(index - 1))
+        end
+    end
+    default = get(discriminator, "defaultMapping", nothing)
+    default isa AbstractString && return _deep_object_resolve(schema, default)
+    return nothing
 end
 
 # Rebuild a bracket tree in the JSON shape `schema` describes: integer-keyed
@@ -448,7 +486,13 @@ function _deep_object_coerce(spec::Spec, descriptor, value)
     return _deep_object_coerce(schema, value, 0)
 end
 
-function _deep_object_coerce(schema, value, depth::Int)
+# `followed` holds the schemas whose discriminator already chose a variant for
+# this value. A variant that reaches its discriminator's owner again, as
+# `Cat = allOf[Pet, ...]` does when `Pet` maps `cat` to `Cat`, is coerced by
+# the owner's other keywords without choosing among its alternatives a second
+# time; otherwise the two would recurse into each other until the depth limit.
+# Properties and items are new values and start with nothing followed.
+function _deep_object_coerce(schema, value, depth::Int, followed::Tuple = ())
     depth > 64 && return _deep_object_coerce(nothing, value, 0)
     data = schema === nothing ? nothing : schema.data
     if data isa AbstractDict
@@ -456,7 +500,7 @@ function _deep_object_coerce(schema, value, depth::Int)
         if reference isa AbstractString
             resolved = _deep_object_reference(schema, reference)
             if resolved !== nothing
-                value = _deep_object_coerce(resolved, value, depth + 1)
+                value = _deep_object_coerce(resolved, value, depth + 1, followed)
                 schema.dialect.ref_siblings || return value
             end
         end
@@ -465,16 +509,28 @@ function _deep_object_coerce(schema, value, depth::Int)
             for index in eachindex(alternatives)
                 child = _deep_object_child(schema, "allOf", string(index - 1))
                 child === nothing && continue
-                value = _deep_object_coerce(child, value, depth + 1)
+                value = _deep_object_coerce(child, value, depth + 1, followed)
+            end
+        end
+        owner = haskey(data, "discriminator") ?
+                SchemaEngine.Resources.canonical(schema.registry, schema.root) : nothing
+        chosen = owner !== nothing && owner in followed
+        if !chosen
+            selected = _deep_object_discriminated(schema, data, value)
+            if selected !== nothing
+                followed = (followed..., owner)
+                value = _deep_object_coerce(selected, value, depth + 1, followed)
+                chosen = true
             end
         end
         for keyword in ("oneOf", "anyOf")
+            chosen && break
             alternatives = get(data, keyword, nothing)
             alternatives isa AbstractVector || continue
             for index in eachindex(alternatives)
                 child = _deep_object_child(schema, keyword, string(index - 1))
                 child === nothing && continue
-                candidate = _deep_object_coerce(child, value, depth + 1)
+                candidate = _deep_object_coerce(child, value, depth + 1, followed)
                 if SchemaEngine.validate(child, candidate) === nothing
                     value = candidate
                     break
