@@ -486,7 +486,13 @@ function _deep_object_coerce(spec::Spec, descriptor, value)
     return _deep_object_coerce(schema, value, 0)
 end
 
-function _deep_object_coerce(schema, value, depth::Int)
+# `followed` holds the schemas whose discriminator already chose a variant for
+# this value. A variant that reaches its discriminator's owner again, as
+# `Cat = allOf[Pet, ...]` does when `Pet` maps `cat` to `Cat`, is coerced by
+# the owner's other keywords without choosing among its alternatives a second
+# time; otherwise the two would recurse into each other until the depth limit.
+# Properties and items are new values and start with nothing followed.
+function _deep_object_coerce(schema, value, depth::Int, followed::Tuple = ())
     depth > 64 && return _deep_object_coerce(nothing, value, 0)
     data = schema === nothing ? nothing : schema.data
     if data isa AbstractDict
@@ -494,7 +500,7 @@ function _deep_object_coerce(schema, value, depth::Int)
         if reference isa AbstractString
             resolved = _deep_object_reference(schema, reference)
             if resolved !== nothing
-                value = _deep_object_coerce(resolved, value, depth + 1)
+                value = _deep_object_coerce(resolved, value, depth + 1, followed)
                 schema.dialect.ref_siblings || return value
             end
         end
@@ -503,19 +509,28 @@ function _deep_object_coerce(schema, value, depth::Int)
             for index in eachindex(alternatives)
                 child = _deep_object_child(schema, "allOf", string(index - 1))
                 child === nothing && continue
-                value = _deep_object_coerce(child, value, depth + 1)
+                value = _deep_object_coerce(child, value, depth + 1, followed)
             end
         end
-        selected = _deep_object_discriminated(schema, data, value)
-        selected === nothing || (value = _deep_object_coerce(selected, value, depth + 1))
+        owner = haskey(data, "discriminator") ?
+                SchemaEngine.Resources.canonical(schema.registry, schema.root) : nothing
+        chosen = owner !== nothing && owner in followed
+        if !chosen
+            selected = _deep_object_discriminated(schema, data, value)
+            if selected !== nothing
+                followed = (followed..., owner)
+                value = _deep_object_coerce(selected, value, depth + 1, followed)
+                chosen = true
+            end
+        end
         for keyword in ("oneOf", "anyOf")
-            selected === nothing || break
+            chosen && break
             alternatives = get(data, keyword, nothing)
             alternatives isa AbstractVector || continue
             for index in eachindex(alternatives)
                 child = _deep_object_child(schema, keyword, string(index - 1))
                 child === nothing && continue
-                candidate = _deep_object_coerce(child, value, depth + 1)
+                candidate = _deep_object_coerce(child, value, depth + 1, followed)
                 if SchemaEngine.validate(child, candidate) === nothing
                     value = candidate
                     break

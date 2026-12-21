@@ -1304,6 +1304,119 @@ end
 end
 
 
+@testset "deepObject discriminator on a base schema" begin
+    # The base schema owns the discriminator and its variants extend it through
+    # `allOf`, so a variant leads back to the base, whose discriminator names
+    # the same variant. Following it again recursed until the depth limit,
+    # where every leaf became a JSON atom: the string `id` "7" became 7.
+    string_schema() = OpenAPI.obj("type" => "string")
+    component(name) = OpenAPI.obj("\$ref" => "#/components/schemas/$name")
+    mapping = OpenAPI.obj(
+        "cat" => "#/components/schemas/Cat",
+        "dog" => "#/components/schemas/Dog",
+    )
+    deep(name, schema) = OpenAPI.obj(
+        "name" => name,
+        "in" => "query",
+        "style" => "deepObject",
+        "explode" => true,
+        "schema" => schema,
+    )
+    extend(properties...) = OpenAPI.obj(
+        "allOf" => Any[
+            component("Pet"),
+            OpenAPI.obj("type" => "object", "properties" => OpenAPI.obj(properties...)),
+        ],
+    )
+    document = OpenAPI.obj(
+        "openapi" => "3.0.3",
+        "info" => OpenAPI.obj("title" => "Pets", "version" => "1.0.0"),
+        "paths" => OpenAPI.obj(
+            "/pets" => OpenAPI.obj(
+                "get" => OpenAPI.obj(
+                    "operationId" => "findPets",
+                    "parameters" => Any[
+                        deep("pet", component("Pet")),
+                        deep(
+                            "either",
+                            OpenAPI.obj(
+                                "type" => "object",
+                                "discriminator" => OpenAPI.obj(
+                                    "propertyName" => "kind",
+                                    "mapping" => mapping,
+                                ),
+                                "anyOf" => Any[component("Cat"), component("Dog")],
+                            ),
+                        ),
+                    ],
+                    "responses" => OpenAPI.obj(
+                        "204" => OpenAPI.obj("description" => "matched"),
+                    ),
+                ),
+            ),
+        ),
+        "components" => OpenAPI.obj(
+            "schemas" => OpenAPI.obj(
+                "Pet" => OpenAPI.obj(
+                    "type" => "object",
+                    "required" => Any["kind"],
+                    "properties" => OpenAPI.obj(
+                        "kind" => string_schema(),
+                        "id" => string_schema(),
+                    ),
+                    "discriminator" => OpenAPI.obj(
+                        "propertyName" => "kind",
+                        "mapping" => mapping,
+                    ),
+                ),
+                "Cat" => extend("lives" => OpenAPI.obj("type" => "integer")),
+                "Dog" => extend("good" => OpenAPI.obj("type" => "boolean")),
+            ),
+        ),
+    )
+    @test OpenAPI.serverplan(document) isa OpenAPI.ServerPlan
+
+    server_host = Module(:DeepBaseServerHost)
+    Base.include_string(
+        server_host,
+        OpenAPI.server(document; name = "DeepBaseServer"),
+        "DeepBaseServer.jl",
+    )
+    S = Base.invokelatest(getfield, server_host, :DeepBaseServer)
+    impl = Module(:DeepBaseImpl)
+    Base.include_string(
+        impl,
+        """
+        seen = Ref{Any}(nothing)
+        findpets(request; pet = nothing, either = nothing) =
+            (seen[] = something(pet, either); nothing)
+        """,
+        "DeepBaseImpl.jl",
+    )
+    router = HTTP.Router()
+    Base.invokelatest(getfield(S, :register!), router, impl)
+    server = HTTP.serve!(router, "127.0.0.1", 0; verbose = false)
+    try
+        base = "http://127.0.0.1:$(HTTP.port(server))"
+        fetch_pets(query) = HTTP.get("$base/pets?$query"; status_exception = false)
+        seen() = Base.invokelatest(getfield, impl, :seen)[]
+
+        for param in ("pet", "either")
+            response = fetch_pets("$param[kind]=cat&$param[id]=7&$param[lives]=9")
+            @test response.status == 204
+            response.status == 204 || continue
+            @test occursin("\"id\":\"7\"", JSON.json(seen()))
+            response = fetch_pets("$param[kind]=dog&$param[id]=8&$param[good]=true")
+            @test response.status == 204
+            response.status == 204 || continue
+            @test occursin("\"id\":\"8\"", JSON.json(seen()))
+        end
+        @test fetch_pets("either[kind]=cat&either[id]=7&either[lives]=many").status == 400
+    finally
+        close(server)
+    end
+end
+
 @testset "explicit server reply statuses" begin
     @test OpenAPI.Reply === OpenAPI.Runtime.Reply
     payload = [1, 2]
