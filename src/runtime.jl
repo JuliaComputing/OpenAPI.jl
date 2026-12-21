@@ -402,8 +402,12 @@ function _deep_object_indices(value::AbstractDict)
     return Any[item for (_, item) in indices]
 end
 
-function _deep_object_leaf(data, leaf::_DeepObjectLeaf)
+# A leaf stays text where the schema declares only strings and becomes a JSON
+# atom otherwise. With `partial`, a schema that declares no type leaves the
+# leaf for another schema of the same value to type.
+function _deep_object_leaf(data, leaf::_DeepObjectLeaf, partial::Bool = false)
     types = _deep_object_types(data)
+    partial && isempty(types) && return leaf
     if "string" in types && all(type -> type == "string" || type == "null", types)
         return leaf.text
     end
@@ -454,9 +458,10 @@ function _deep_object_discriminated(schema, data::AbstractDict, value)
     discriminator isa AbstractDict || return nothing
     property = get(discriminator, "propertyName", nothing)
     property isa AbstractString || return nothing
+    # An `allOf` member may already have typed the tag as the string it is.
     leaf = get(value, property, nothing)
-    leaf isa _DeepObjectLeaf || return nothing
-    tag = leaf.text
+    tag = leaf isa _DeepObjectLeaf ? leaf.text : leaf isa AbstractString ? String(leaf) : nothing
+    tag === nothing && return nothing
     mapping = get(discriminator, "mapping", nothing)
     reference = mapping isa AbstractDict ? get(mapping, tag, nothing) : nothing
     reference isa AbstractString && return _deep_object_resolve(schema, reference)
@@ -492,16 +497,32 @@ end
 # the owner's other keywords without choosing among its alternatives a second
 # time; otherwise the two would recurse into each other until the depth limit.
 # Properties and items are new values and start with nothing followed.
-function _deep_object_coerce(schema, value, depth::Int, followed::Tuple = ())
-    depth > 64 && return _deep_object_coerce(nothing, value, 0)
+#
+# Several schemas can describe one value: `\$ref` siblings, every `allOf`
+# member, the chosen `oneOf`/`anyOf` variant, and the schema's own `properties`.
+# Each is applied with `partial = true`, which types only the leaves that
+# schema declares a type for and leaves the others as `_DeepObjectLeaf`, so a
+# later schema can still type them: `Cat = allOf[Pet, {lives: integer, nick:
+# string}]` must not let `Pet` turn `nick=42` into a number first. The call
+# that owns the value (`partial = false`) turns the leaves no schema typed into
+# JSON atoms.
+function _deep_object_coerce(
+    schema,
+    value,
+    depth::Int,
+    followed::Tuple = (),
+    partial::Bool = false,
+)
+    depth > 64 && return partial ? value : _deep_object_coerce(nothing, value, 0)
     data = schema === nothing ? nothing : schema.data
     if data isa AbstractDict
         reference = get(data, "\$ref", nothing)
         if reference isa AbstractString
             resolved = _deep_object_reference(schema, reference)
             if resolved !== nothing
-                value = _deep_object_coerce(resolved, value, depth + 1, followed)
-                schema.dialect.ref_siblings || return value
+                schema.dialect.ref_siblings ||
+                    return _deep_object_coerce(resolved, value, depth + 1, followed, partial)
+                value = _deep_object_coerce(resolved, value, depth + 1, followed, true)
             end
         end
         alternatives = get(data, "allOf", nothing)
@@ -509,7 +530,7 @@ function _deep_object_coerce(schema, value, depth::Int, followed::Tuple = ())
             for index in eachindex(alternatives)
                 child = _deep_object_child(schema, "allOf", string(index - 1))
                 child === nothing && continue
-                value = _deep_object_coerce(child, value, depth + 1, followed)
+                value = _deep_object_coerce(child, value, depth + 1, followed, true)
             end
         end
         owner = haskey(data, "discriminator") ?
@@ -519,7 +540,7 @@ function _deep_object_coerce(schema, value, depth::Int, followed::Tuple = ())
             selected = _deep_object_discriminated(schema, data, value)
             if selected !== nothing
                 followed = (followed..., owner)
-                value = _deep_object_coerce(selected, value, depth + 1, followed)
+                value = _deep_object_coerce(selected, value, depth + 1, followed, true)
                 chosen = true
             end
         end
@@ -530,15 +551,20 @@ function _deep_object_coerce(schema, value, depth::Int, followed::Tuple = ())
             for index in eachindex(alternatives)
                 child = _deep_object_child(schema, keyword, string(index - 1))
                 child === nothing && continue
-                candidate = _deep_object_coerce(child, value, depth + 1, followed)
-                if SchemaEngine.validate(child, candidate) === nothing
+                # Keep the variant's partial typing so the schema's own
+                # keywords still apply, and validate a copy with the leaves it
+                # left untyped turned into atoms, as a full pass would type
+                # them. Coercing the variant twice instead doubles the work at
+                # every nested union.
+                candidate = _deep_object_coerce(child, value, depth + 1, followed, true)
+                if SchemaEngine.validate(child, _deep_object_coerce(nothing, candidate, 0)) === nothing
                     value = candidate
                     break
                 end
             end
         end
     end
-    value isa _DeepObjectLeaf && return _deep_object_leaf(data, value)
+    value isa _DeepObjectLeaf && return _deep_object_leaf(data, value, partial)
     if value isa AbstractDict
         items = _deep_object_expects_array(data) ? _deep_object_indices(value) : nothing
         if items === nothing
@@ -551,7 +577,8 @@ function _deep_object_coerce(schema, value, depth::Int, followed::Tuple = ())
                 if child === nothing && additional isa AbstractDict
                     child = _deep_object_child(schema, "additionalProperties")
                 end
-                output[key] = _deep_object_coerce(child, item, depth + 1)
+                output[key] = partial && child === nothing ? item :
+                              _deep_object_coerce(child, item, depth + 1, (), partial)
             end
             return output
         end
@@ -573,7 +600,8 @@ function _deep_object_coerce(schema, value, depth::Int, followed::Tuple = ())
             elseif items isa AbstractDict
                 child = _deep_object_child(schema, "items")
             end
-            output[index] = _deep_object_coerce(child, item, depth + 1)
+            output[index] = partial && child === nothing ? item :
+                            _deep_object_coerce(child, item, depth + 1, (), partial)
         end
         return output
     end
