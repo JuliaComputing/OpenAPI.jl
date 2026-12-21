@@ -1417,6 +1417,185 @@ end
     end
 end
 
+@testset "deepObject leaves typed by every schema of a value" begin
+    # A value can be described by several schemas at once: `allOf` members, a
+    # chosen variant, and the schema's own `properties`. A leaf must be typed by
+    # the schema that declares it, so an earlier member that does not declare
+    # it must leave it alone: typing by `Pet` first turned Cat's `nick=42`
+    # into the number 42, which Cat then rejected.
+    S(type) = OpenAPI.obj("type" => type)
+    object(properties...; extra...) =
+        OpenAPI.obj("type" => "object", "properties" => OpenAPI.obj(properties...), extra...)
+    component(name) = OpenAPI.obj("\$ref" => "#/components/schemas/$name")
+    deep(name, schema) = OpenAPI.obj(
+        "name" => name,
+        "in" => "query",
+        "style" => "deepObject",
+        "explode" => true,
+        "schema" => schema,
+    )
+    pets = OpenAPI.obj(
+        "cat" => "#/components/schemas/Cat",
+        "dog" => "#/components/schemas/Dog",
+    )
+    parameters = Any[
+        # The base schema owns the discriminator; variants extend it.
+        deep("pet", component("Pet")),
+        deep(
+            "either",
+            OpenAPI.obj(
+                "type" => "object",
+                "discriminator" => OpenAPI.obj("propertyName" => "kind", "mapping" => pets),
+                "anyOf" => Any[component("Cat"), component("Dog")],
+            ),
+        ),
+        # The tag comes from an `allOf` member, the leaf from the variant.
+        deep(
+            "mixed",
+            OpenAPI.obj(
+                "type" => "object",
+                "allOf" => Any[object("kind" => S("string"))],
+                "discriminator" => OpenAPI.obj("propertyName" => "kind"),
+                "oneOf" => Any[component("Count"), component("Label")],
+            ),
+        ),
+        # The schema's own properties apply after its `allOf` members, and a
+        # leaf no schema declares still becomes a JSON atom.
+        deep(
+            "own",
+            object(
+                "label" => S("string");
+                allOf = Any[object("size" => S("number"))],
+                additionalProperties = true,
+            ),
+        ),
+        # Members describe different parts of a nested object and an array.
+        deep(
+            "nested",
+            OpenAPI.obj(
+                "type" => "object",
+                "allOf" => Any[
+                    object(
+                        "owner" => object("age" => S("integer")),
+                        "tags" => S("array"),
+                    ),
+                    object(
+                        "owner" => object("name" => S("string")),
+                        "tags" => OpenAPI.obj("type" => "array", "items" => S("string")),
+                    ),
+                ],
+            ),
+        ),
+    ]
+    extend(properties...) =
+        OpenAPI.obj("allOf" => Any[component("Pet"), object(properties...)])
+    document = OpenAPI.obj(
+        "openapi" => "3.0.3",
+        "info" => OpenAPI.obj("title" => "Composed values", "version" => "1.0.0"),
+        "paths" => OpenAPI.obj(
+            "/things" => OpenAPI.obj(
+                "get" => OpenAPI.obj(
+                    "operationId" => "findThings",
+                    "parameters" => parameters,
+                    "responses" => OpenAPI.obj(
+                        "204" => OpenAPI.obj("description" => "matched"),
+                    ),
+                ),
+            ),
+        ),
+        "components" => OpenAPI.obj(
+            "schemas" => OpenAPI.obj(
+                "Pet" => object(
+                    "kind" => S("string"),
+                    "id" => S("string");
+                    required = Any["kind"],
+                    discriminator = OpenAPI.obj("propertyName" => "kind", "mapping" => pets),
+                ),
+                "Cat" => extend("lives" => S("integer"), "nick" => S("string")),
+                "Dog" => extend("good" => S("boolean"), "nick" => S("string")),
+                "Count" => object("kind" => S("string"), "value" => S("number")),
+                "Label" => object("kind" => S("string"), "value" => S("string")),
+            ),
+        ),
+    )
+    @test OpenAPI.serverplan(document) isa OpenAPI.ServerPlan
+
+    server_host = Module(:DeepComposedServerHost)
+    Base.include_string(
+        server_host,
+        OpenAPI.server(document; name = "DeepComposedServer"),
+        "DeepComposedServer.jl",
+    )
+    S_ = Base.invokelatest(getfield, server_host, :DeepComposedServer)
+    impl = Module(:DeepComposedImpl)
+    Base.include_string(
+        impl,
+        """
+        seen = Ref{Any}(nothing)
+        function findthings(request; kwargs...)
+            for (_, value) in kwargs
+                value === nothing || (seen[] = value)
+            end
+            return nothing
+        end
+        """,
+        "DeepComposedImpl.jl",
+    )
+    router = HTTP.Router()
+    Base.invokelatest(getfield(S_, :register!), router, impl)
+    server = HTTP.serve!(router, "127.0.0.1", 0; verbose = false)
+    try
+        base = "http://127.0.0.1:$(HTTP.port(server))"
+        fetch_things(query) = HTTP.get("$base/things?$query"; status_exception = false)
+        # The model the handler received, or the status of a rejected request.
+        function received(query)
+            response = fetch_things(query)
+            response.status == 204 || return response.status
+            return Base.invokelatest(getfield, impl, :seen)[]
+        end
+        # A field of a received model by its document name: union wrappers are
+        # unwrapped and undeclared keys are read from `additional_properties`.
+        unwrap(model) = fieldnames(typeof(model)) == (:value,) ? model.value : model
+        function field(model, names...)
+            for name in names
+                model = unwrap(model)
+                symbol = Symbol(name)
+                model = hasfield(typeof(model), symbol) ? getfield(model, symbol) :
+                        model.additional_properties[name]
+            end
+            return model
+        end
+
+        for param in ("pet", "either")
+            cat = received("$param[kind]=cat&$param[id]=7&$param[nick]=42&$param[lives]=9")
+            @test field(cat, "id") == "7"
+            @test field(cat, "nick") == "42"
+            @test field(cat, "lives") === 9
+            dog = received("$param[kind]=dog&$param[nick]=true&$param[good]=true")
+            @test field(dog, "nick") == "true"
+            @test field(dog, "good") === true
+        end
+        @test received("either[kind]=cat&either[lives]=many") == 400
+
+        @test field(received("mixed[kind]=Label&mixed[value]=42"), "value") == "42"
+        @test field(received("mixed[kind]=Count&mixed[value]=42"), "value") == 42
+
+        own = received("own[size]=2.5&own[label]=42&own[extra]=5")
+        @test field(own, "size") == 2.5
+        @test field(own, "label") == "42"
+        @test field(own, "extra") === 5
+
+        nested = received(
+            "nested[owner][age]=3&nested[owner][name]=42&nested[tags][0]=1&nested[tags][1]=true",
+        )
+        @test field(nested, "owner", "age") === 3
+        @test field(nested, "owner", "name") == "42"
+        @test field(nested, "tags") == ["1", "true"]
+    finally
+        close(server)
+    end
+end
+
 @testset "explicit server reply statuses" begin
     @test OpenAPI.Reply === OpenAPI.Runtime.Reply
     payload = [1, 2]
