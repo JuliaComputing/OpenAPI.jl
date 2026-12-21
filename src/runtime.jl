@@ -551,11 +551,14 @@ function _deep_object_coerce(
             for index in eachindex(alternatives)
                 child = _deep_object_child(schema, keyword, string(index - 1))
                 child === nothing && continue
-                # Validate a fully typed candidate, then keep the variant's
-                # partial typing so the schema's own keywords still apply.
-                candidate = _deep_object_coerce(child, value, depth + 1, followed)
-                if SchemaEngine.validate(child, candidate) === nothing
-                    value = _deep_object_coerce(child, value, depth + 1, followed, true)
+                # Keep the variant's partial typing so the schema's own
+                # keywords still apply, and validate a copy with the leaves it
+                # left untyped turned into atoms, as a full pass would type
+                # them. Coercing the variant twice instead doubles the work at
+                # every nested union.
+                candidate = _deep_object_coerce(child, value, depth + 1, followed, true)
+                if SchemaEngine.validate(child, _deep_object_coerce(nothing, candidate, 0)) === nothing
+                    value = candidate
                     break
                 end
             end

@@ -1486,6 +1486,9 @@ end
                 ],
             ),
         ),
+        # A union that nests itself: each level must be coerced once, not once
+        # to validate and again to keep, or the work doubles per level.
+        deep("chain", component("Node")),
     ]
     extend(properties...) =
         OpenAPI.obj("allOf" => Any[component("Pet"), object(properties...)])
@@ -1515,6 +1518,10 @@ end
                 "Dog" => extend("good" => S("boolean"), "nick" => S("string")),
                 "Count" => object("kind" => S("string"), "value" => S("number")),
                 "Label" => object("kind" => S("string"), "value" => S("string")),
+                "Node" => OpenAPI.obj(
+                    "type" => "object",
+                    "oneOf" => Any[object("next" => component("Node"), "v" => S("string"))],
+                ),
             ),
         ),
     )
@@ -1591,6 +1598,12 @@ end
         @test field(nested, "owner", "age") === 3
         @test field(nested, "owner", "name") == "42"
         @test field(nested, "tags") == ["1", "true"]
+
+        chain(levels) = received("chain" * "[next]"^levels * "[v]=1")
+        @test field(chain(2), "next", "next", "v") == "1"
+        elapsed = @elapsed deep_chain = chain(20)
+        @test field(deep_chain, fill("next", 20)..., "v") == "1"
+        @test elapsed < 2
     finally
         close(server)
     end
