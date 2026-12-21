@@ -1130,6 +1130,179 @@ end
     end
 end
 
+@testset "deepObject discriminated unions" begin
+    # Shaped like a listing API's filters: the variants declare no required
+    # fields and allow extra properties, so every variant accepts any object
+    # and only the discriminator tells them apart. A leaf must be typed by the
+    # variant the discriminator names, not by the first variant that validates:
+    # FilterSet does not declare `term`, so typing by it turned a search for
+    # "42" into the number 42, which FilterSearch then rejected.
+    string_schema() = OpenAPI.obj("type" => "string")
+    component(name) = OpenAPI.obj("\$ref" => "#/components/schemas/$name")
+    variants() = Any[component("FilterSet"), component("FilterRange"), component("FilterSearch")]
+    filters(discriminator) = OpenAPI.obj(
+        "type" => "array",
+        "items" => OpenAPI.obj("discriminator" => discriminator, "anyOf" => variants()),
+    )
+    deep(name, schema) = OpenAPI.obj(
+        "name" => name,
+        "in" => "query",
+        "style" => "deepObject",
+        "explode" => true,
+        "schema" => schema,
+    )
+    mapping = OpenAPI.obj(
+        "FilterSet" => "#/components/schemas/FilterSet",
+        "FilterRange" => "#/components/schemas/FilterRange",
+        "FilterSearch" => "#/components/schemas/FilterSearch",
+    )
+    document = OpenAPI.obj(
+        "openapi" => "3.0.3",
+        "info" => OpenAPI.obj("title" => "Discriminated listing", "version" => "1.0.0"),
+        "paths" => OpenAPI.obj(
+            "/items" => OpenAPI.obj(
+                "get" => OpenAPI.obj(
+                    "operationId" => "listItems",
+                    "parameters" => Any[
+                        deep(
+                            "filters",
+                            filters(OpenAPI.obj("propertyName" => "type", "mapping" => mapping)),
+                        ),
+                        deep("implicit", filters(OpenAPI.obj("propertyName" => "type"))),
+                    ],
+                    "responses" => OpenAPI.obj(
+                        "200" => OpenAPI.obj(
+                            "description" => "echo",
+                            "content" => OpenAPI.obj(
+                                "application/json" => OpenAPI.obj("schema" => component("Echo")),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+        "components" => OpenAPI.obj(
+            "schemas" => OpenAPI.obj(
+                "FilterSet" => OpenAPI.obj(
+                    "type" => "object",
+                    "properties" => OpenAPI.obj(
+                        "type" => string_schema(),
+                        "name" => string_schema(),
+                        "data" => OpenAPI.obj("type" => "array", "items" => string_schema()),
+                    ),
+                ),
+                "FilterRange" => OpenAPI.obj(
+                    "type" => "object",
+                    "properties" => OpenAPI.obj(
+                        "type" => string_schema(),
+                        "name" => string_schema(),
+                        "min" => OpenAPI.obj("type" => "number"),
+                        "max" => OpenAPI.obj("type" => "number"),
+                    ),
+                ),
+                "FilterSearch" => OpenAPI.obj(
+                    "type" => "object",
+                    "properties" => OpenAPI.obj(
+                        "type" => string_schema(),
+                        "name" => string_schema(),
+                        "term" => string_schema(),
+                        "case_sensitive" => OpenAPI.obj("type" => "boolean"),
+                    ),
+                ),
+                "Echo" => OpenAPI.obj(
+                    "type" => "object",
+                    "properties" => OpenAPI.obj(
+                        "filters" => filters(OpenAPI.obj("propertyName" => "type", "mapping" => mapping)),
+                        "implicit" => filters(OpenAPI.obj("propertyName" => "type")),
+                    ),
+                ),
+            ),
+        ),
+    )
+    @test OpenAPI.serverplan(document) isa OpenAPI.ServerPlan
+
+    server_host = Module(:DeepUnionServerHost)
+    Base.include_string(
+        server_host,
+        OpenAPI.server(document; name = "DeepUnionServer"),
+        "DeepUnionServer.jl",
+    )
+    S = Base.invokelatest(getfield, server_host, :DeepUnionServer)
+    impl = Module(:DeepUnionImpl)
+    Base.include_string(
+        impl,
+        """
+        using OpenAPI
+        present(value) = !(value === nothing || value === OpenAPI.Runtime.ABSENT)
+        function listitems(request; filters = nothing, implicit = nothing)
+            echo = Dict{String,Any}()
+            present(filters) && (echo["filters"] = filters)
+            present(implicit) && (echo["implicit"] = implicit)
+            return echo
+        end
+        """,
+        "DeepUnionImpl.jl",
+    )
+    router = HTTP.Router()
+    Base.invokelatest(getfield(S, :register!), router, impl)
+    server = HTTP.serve!(router, "127.0.0.1", 0; verbose = false)
+    try
+        base = "http://127.0.0.1:$(HTTP.port(server))"
+        fetch_items(query) = HTTP.get("$base/items?$query"; status_exception = false)
+        parsed(response) = JSON.parse(String(response.body))
+        search(param, term) =
+            "$param[0][type]=FilterSearch&$param[0][name]=global&$param[0][term]=$term"
+
+        @testset "a search term keeps the string type its variant declares ($param)" for param in
+            ("filters", "implicit")
+            for term in ("42", "-5", "3.14", "1e3", "true", "null", "1797565148530", "abc123")
+                response = fetch_items(search(param, term))
+                @test response.status == 200
+                response.status == 200 || continue
+                @test parsed(response)[param] ==
+                      [Dict("type" => "FilterSearch", "name" => "global", "term" => term)]
+            end
+        end
+
+        @testset "each item is typed by its own variant ($param)" for param in
+            ("filters", "implicit")
+            response = fetch_items(
+                search(param, "2024") * "&$param[0][case_sensitive]=true" *
+                "&$param[1][type]=FilterSet&$param[1][name]=year&$param[1][data][0]=2024" *
+                "&$param[2][type]=FilterRange&$param[2][name]=size&$param[2][min]=1" *
+                "&$param[2][max]=2.5",
+            )
+            @test response.status == 200
+            response.status == 200 || continue
+            @test parsed(response)[param] == [
+                Dict(
+                    "type" => "FilterSearch",
+                    "name" => "global",
+                    "term" => "2024",
+                    "case_sensitive" => true,
+                ),
+                Dict("type" => "FilterSet", "name" => "year", "data" => ["2024"]),
+                Dict("type" => "FilterRange", "name" => "size", "min" => 1, "max" => 2.5),
+            ]
+        end
+
+        @testset "the chosen variant still validates its leaves" begin
+            @test fetch_items(
+                "filters[0][type]=FilterRange&filters[0][name]=size&filters[0][min]=small",
+            ).status == 400
+            @test fetch_items(search("filters", "x") * "&filters[0][case_sensitive]=maybe").status ==
+                  400
+        end
+
+        @testset "an unknown tag is a client error" begin
+            response = fetch_items("filters[0][type]=FilterOther&filters[0][term]=42")
+            @test response.status == 400
+        end
+    finally
+        close(server)
+    end
+end
+
 
 @testset "explicit server reply statuses" begin
     @test OpenAPI.Reply === OpenAPI.Runtime.Reply
